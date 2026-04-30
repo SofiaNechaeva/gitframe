@@ -9,7 +9,10 @@ import (
 	"os"
 
 	"gitfame"
+	"gitfame/internal/aggregator"
+	"gitfame/internal/files"
 	"gitfame/internal/flags"
+	"gitfame/internal/output"
 )
 
 type LanguageEntry struct {
@@ -52,17 +55,42 @@ func main() {
 
 	//парсим флаги и выходим с 1, если некорректны
 	cfg, err := flags.Parse(langMap)
-	fmt.Println(cfg)
 
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Invalid flags: %s\n", err)
 		os.Exit(1)
 	}
 
-	// получаем множестов файлов репозитория и используя собранные флаги фильтруем их
+	// Строим map[string][]string для files.GetFilteredRepositoryFiles
+	filesConfig := map[string][]string{
+		"repository":  {cfg.Repository},
+		"revision":    {cfg.Revision},
+		"extensions":  cfg.Extensions,
+		"languages":   cfg.Languages,
+		"exclude":     cfg.Exclude,
+		"restrict-to": cfg.RestrictTo,
+	}
 
-	// используя полученное множество файлов, проходимся по ним построчно ( параллельно )
-	// и считаем статистики
+	// Получаем отфильтрованный список файлов репозитория
+	filteredFiles, err := files.GetFilteredRepositoryFiles(filesConfig)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error listing files: %s\n", err)
+		os.Exit(1)
+	}
 
-	//выводим статистики в нужном формате
+	// Параллельно запускаем git blame и считаем статистики по авторам
+	stats, err := aggregator.ExecuteGitFrame(cfg, filteredFiles)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error computing stats: %s\n", err)
+		os.Exit(1)
+	}
+
+	// Сортируем согласно --order-by
+	output.Sort(stats, cfg)
+
+	// Выводим в нужном формате
+	if err := output.Write(os.Stdout, stats, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "Error writing output: %s\n", err)
+		os.Exit(1)
+	}
 }
