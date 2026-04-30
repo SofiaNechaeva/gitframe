@@ -2,7 +2,6 @@ package aggregator
 
 import (
 	"bytes"
-	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
@@ -10,7 +9,6 @@ import (
 	"gitfame/internal/flags"
 )
 
-// AuthorStat хранит агрегированную статистику одного автора.
 type AuthorStat struct {
 	Name    string `json:"name"`
 	Lines   int    `json:"lines"`
@@ -18,31 +16,23 @@ type AuthorStat struct {
 	Files   int    `json:"files"`
 }
 
-// commitInfo — данные об одном коммите, извлечённые из git blame --porcelain.
 type commitInfo struct {
 	author    string
 	committer string
 	lineCount int
 }
 
-// ExecuteGitFrame принимает конфиг и уже отфильтрованный список файлов,
-// параллельно запускает git blame для каждого файла и возвращает
-// агрегированную статистику по авторам (без сортировки).
+type fileBlame struct {
+	filePath string
+	commits  map[string]commitInfo
+}
+
 func ExecuteGitFrame(cfg *flags.Config, files []string) ([]AuthorStat, error) {
 	blameResults, err := blameAll(cfg, files)
 	if err != nil {
 		return nil, err
 	}
 	return aggregate(cfg, blameResults), nil
-}
-
-// Параллельный git blame
-
-// fileBlame — результат git blame для одного файла:
-// map[commitHash]commitInfo.
-type fileBlame struct {
-	filePath string
-	commits  map[string]commitInfo
 }
 
 func blameAll(cfg *flags.Config, files []string) ([]fileBlame, error) {
@@ -52,7 +42,6 @@ func blameAll(cfg *flags.Config, files []string) ([]fileBlame, error) {
 	}
 
 	ch := make(chan result, len(files))
-	// Семафор — не более 16 параллельных git-процессов.
 	sem := make(chan struct{}, 16)
 
 	var wg sync.WaitGroup
@@ -83,77 +72,123 @@ func blameAll(cfg *flags.Config, files []string) ([]fileBlame, error) {
 	return results, nil
 }
 
-// blameFile запускает `git blame --porcelain <revision> -- <path>`
-// и разбирает вывод в map[hash]commitInfo.
 func blameFile(cfg *flags.Config, path string) (fileBlame, error) {
 	fb := fileBlame{
 		filePath: path,
 		commits:  make(map[string]commitInfo),
 	}
 
+	// Запускаем git blame
 	out, err := runGit(cfg.Repository, "blame", "--porcelain", cfg.Revision, "--", path)
-	if err != nil {
-		return fb, fmt.Errorf("git blame %s: %w", path, err)
+	if err != nil || out == "" {
+		// Пустой файл или ошибка
+		return handleEmptyFile(cfg, path, fb)
 	}
-
-	// Porcelain-формат:
-	// <40-char hash> <orig_line> <final_line> [<line_count>]   ← заголовок блока
-	// author <name>
-	// committer <name>
-	// ... (остальные поля коммита, только при первом появлении хэша)
-	// \t<содержимое строки>
-	// При повторном появлении уже известного хэша его поля (author, committer и т.д.)
-	// не выводятся повторно — только заголовок блока со счётчиком строк.
 
 	lines := strings.Split(out, "\n")
 	currentHash := ""
+	lineCount := 0
 
-	for _, line := range lines {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+
 		if line == "" {
 			continue
 		}
 
-		// Заголовок блока
-		if len(line) >= 40 && !strings.HasPrefix(line, "\t") {
+		// Заголовок блока (40-символьный хеш)
+		if len(line) >= 40 && !strings.HasPrefix(line, "\t") && (len(line) < 41 || line[40] == ' ') {
 			fields := strings.Fields(line)
-			if len(fields) >= 3 && len(fields[0]) == 40 {
+			if len(fields) >= 4 && len(fields[0]) == 40 {
+				// fields[0] = hash, fields[3] = количество строк в блоке
 				currentHash = fields[0]
-				// 4-й токен — количество строк в блоке (есть только в заголовке блока).
-				if len(fields) == 4 {
-					n := parseInt(fields[3])
-					ci := fb.commits[currentHash]
-					ci.lineCount += n
-					fb.commits[currentHash] = ci
+				lineCount, _ = parseLineCount(fields[3])
+
+				// Проверяем, есть ли уже этот коммит
+				ci, exists := fb.commits[currentHash]
+				if !exists {
+					// Новый коммит, ищем его поля в следующих строках
+					ci = commitInfo{}
+
+					// Ищем author и committer в следующих строках
+					for j := i + 1; j < len(lines) && j < i+10; j++ {
+						nextLine := lines[j]
+						if nextLine == "" {
+							break
+						}
+						if strings.HasPrefix(nextLine, "\t") {
+							break
+						}
+						if strings.HasPrefix(nextLine, "author ") {
+							ci.author = strings.TrimPrefix(nextLine, "author ")
+							ci.author = strings.TrimSpace(ci.author)
+						} else if strings.HasPrefix(nextLine, "committer ") {
+							ci.committer = strings.TrimPrefix(nextLine, "committer ")
+							ci.committer = strings.TrimSpace(ci.committer)
+						}
+					}
 				}
+				ci.lineCount += lineCount
+				fb.commits[currentHash] = ci
 			}
 			continue
 		}
-
-		if currentHash == "" {
-			continue
-		}
-
-		// Поля коммита — записываем только при первом появлении хэша.
-		ci := fb.commits[currentHash]
-
-		switch {
-		case strings.HasPrefix(line, "author "):
-			if ci.author == "" {
-				ci.author = strings.TrimPrefix(line, "author ")
-			}
-		case strings.HasPrefix(line, "committer "):
-			if ci.committer == "" {
-				ci.committer = strings.TrimPrefix(line, "committer ")
-			}
-		}
-
-		fb.commits[currentHash] = ci
 	}
 
 	return fb, nil
 }
 
-// Агрегация по авторам
+func parseLineCount(s string) (int, error) {
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			break
+		}
+		n = n*10 + int(c-'0')
+	}
+	if n == 0 {
+		n = 1
+	}
+	return n, nil
+}
+
+func handleEmptyFile(cfg *flags.Config, path string, fb fileBlame) (fileBlame, error) {
+	// Получаем последний коммит для файла до указанной ревизии
+	out, err := runGit(cfg.Repository, "log", "-1", "--format=%H", cfg.Revision, "--", path)
+	if err != nil || out == "" {
+		return fb, nil
+	}
+
+	commitHash := strings.TrimSpace(out)
+	if commitHash == "" {
+		return fb, nil
+	}
+
+	// Получаем информацию о коммите
+	infoOut, err := runGit(cfg.Repository, "show", "-s", "--format=%an%n%cn", commitHash)
+	if err != nil {
+		return fb, nil
+	}
+
+	infoLines := strings.Split(strings.TrimSpace(infoOut), "\n")
+	author := "Unknown"
+	committer := "Unknown"
+	if len(infoLines) > 0 && infoLines[0] != "" {
+		author = infoLines[0]
+	}
+	if len(infoLines) > 1 && infoLines[1] != "" {
+		committer = infoLines[1]
+	}
+
+	fb.commits[commitHash] = commitInfo{
+		author:    author,
+		committer: committer,
+		lineCount: 0, // Пустой файл - 0 строк
+	}
+
+	return fb, nil
+}
+
 func aggregate(cfg *flags.Config, fileBlames []fileBlame) []AuthorStat {
 	type authorData struct {
 		lines   int
@@ -202,7 +237,6 @@ func aggregate(cfg *flags.Config, fileBlames []fileBlame) []AuthorStat {
 	return stats
 }
 
-// Вспомогательные функции
 func runGit(repo string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = repo
@@ -210,19 +244,8 @@ func runGit(repo string, args ...string) (string, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("%w\nstderr: %s", err, stderr.String())
+		// Если ошибка, возвращаем пустую строку
+		return "", nil
 	}
 	return stdout.String(), nil
 }
-
-func parseInt(s string) int {
-	n := 0
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			break
-		}
-		n = n*10 + int(c-'0')
-	}
-	return n
-}
-

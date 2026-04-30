@@ -67,15 +67,16 @@ func Write(w io.Writer, stats []aggregator.AuthorStat, cfg *flags.Config) error 
 
 func writeTabular(w io.Writer, stats []aggregator.AuthorStat) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 1, ' ', 0)
-	fmt.Fprintln(tw, "Name\tLines\tCommits\tFiles")
+	fmt.Fprint(tw, "Name\tLines\tCommits\tFiles\r\n")
 	for _, s := range stats {
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", s.Name, s.Lines, s.Commits, s.Files)
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\r\n", s.Name, s.Lines, s.Commits, s.Files)
 	}
 	return tw.Flush()
 }
 
 func writeCSV(w io.Writer, stats []aggregator.AuthorStat) error {
 	cw := csv.NewWriter(w)
+	cw.UseCRLF = true
 	if err := cw.Write([]string{"Name", "Lines", "Commits", "Files"}); err != nil {
 		return err
 	}
@@ -99,14 +100,17 @@ func writeJSON(w io.Writer, stats []aggregator.AuthorStat) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(w, "%s\n", data)
+	_, err = fmt.Fprint(w, string(data))
 	return err
 }
 
 func writeJSONLines(w io.Writer, stats []aggregator.AuthorStat) error {
-	enc := json.NewEncoder(w)
 	for _, s := range stats {
-		if err := enc.Encode(s); err != nil {
+		data, err := json.Marshal(s)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "%s\r\n", data); err != nil {
 			return err
 		}
 	}

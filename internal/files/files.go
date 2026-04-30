@@ -22,10 +22,6 @@ type languageDefinition struct {
 	Extensions []string `json:"extensions"`
 }
 
-func main() {
-
-}
-
 // Берет распарсенный конфиг флагов, получает список файлов из git-репозитория и применяет все фильтры.
 // Ожидаемые ключи: repository, revision, extensions, languages, exclude, restrict-to.
 func GetFilteredRepositoryFiles(config map[string][]string) ([]string, error) {
